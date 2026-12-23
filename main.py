@@ -78,10 +78,18 @@ def check_signal(symbol: str):
     last_price = closes[-1]
 
     if prev_fast <= prev_slow and ema_fast > ema_slow:
-        return "LONG", last_price, last_price * 1.012, last_price * 0.994
+        tp1 = last_price * 1.006
+        tp2 = last_price * 1.012
+        tp3 = last_price * 1.020
+        sl = last_price * 0.994
+        return "LONG", last_price, tp1, tp2, tp3, sl
 
     if prev_fast >= prev_slow and ema_fast < ema_slow:
-        return "SHORT", last_price, last_price * 0.988, last_price * 1.006
+        tp1 = last_price * 0.994
+        tp2 = last_price * 0.988
+        tp3 = last_price * 0.980
+        sl = last_price * 1.006
+        return "SHORT", last_price, tp1, tp2, tp3, sl
 
     return None
 
@@ -102,7 +110,7 @@ def main() -> None:
             for symbol in SYMBOLS:
                 sig = check_signal(symbol)
                 if sig:
-                    side, entry, tp, sl = sig
+                    side, entry, tp1, tp2, tp3, sl = sig
                     bucket = int(time.time() // 900)
                     key = (symbol, bucket)
                     if last_sent.get(key) != side:
@@ -111,7 +119,8 @@ def main() -> None:
                             f"⚡ <b>{symbol} — {side}</b>\n"
                             f"Mod: <b>{LEVERAGE}x {MARGIN_MODE}</b> ({INTERVAL})\n"
                             f"Giriş: <code>{entry:.4f}</code>\n"
-                            f"TP: <code>{tp:.4f}</code> | SL: <code>{sl:.4f}</code>"
+                            f"TP1: <code>{tp1:.4f}</code> | TP2: <code>{tp2:.4f}</code> | TP3: <code>{tp3:.4f}</code>\n"
+                            f"SL: <code>{sl:.4f}</code>"
                         )
                         log(f"Sinyal gönderildi: {symbol} {side} @ {entry:.4f}")
                         send_telegram(msg)
