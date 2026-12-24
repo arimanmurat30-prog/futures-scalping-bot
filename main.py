@@ -14,6 +14,7 @@ TOP_N = int(os.getenv("TOP_N", "100"))
 INTERVAL = os.getenv("INTERVAL", "15m").strip()
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.25"))
+TRADE_TTL_HOURS = float(os.getenv("TRADE_TTL_HOURS", "24"))
 LEVERAGE = 2
 MARGIN_MODE = "Isolated"
 
@@ -58,6 +59,12 @@ def get_top_symbols(limit: int = 100):
     ]
     usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
     return [t["symbol"] for t in usdt_pairs[:limit]]
+
+
+def get_all_prices() -> dict:
+    r = requests.get(f"{BINANCE_FAPI}/fapi/v1/ticker/price", timeout=15)
+    r.raise_for_status()
+    return {item["symbol"]: float(item["price"]) for item in r.json()}
 
 
 def fetch_klines(symbol: str, interval: str = "15m", limit: int = 60):
@@ -121,6 +128,76 @@ def interval_to_seconds(interval: str) -> int:
     return mapping.get(interval.lower(), 900)
 
 
+def fmt_price(price: float) -> str:
+    return f"{price:.6f}" if price < 1 else f"{price:.4f}"
+
+
+def check_active_trades(active_trades: dict, prices: dict) -> None:
+    now = time.time()
+    ttl_sec = TRADE_TTL_HOURS * 3600
+    to_remove = []
+
+    for symbol, trade in active_trades.items():
+        if now - trade["created_at"] > ttl_sec:
+            to_remove.append(symbol)
+            continue
+
+        price = prices.get(symbol)
+        if price is None:
+            continue
+
+        side = trade["side"]
+        hit_levels = []
+
+        if side == "LONG":
+            if not trade["tp1_hit"] and price >= trade["tp1"]:
+                trade["tp1_hit"] = True
+                hit_levels.append("TP1 ✅")
+            if not trade["tp2_hit"] and price >= trade["tp2"]:
+                trade["tp2_hit"] = True
+                hit_levels.append("TP2 ✅")
+            if not trade["tp3_hit"] and price >= trade["tp3"]:
+                trade["tp3_hit"] = True
+                hit_levels.append("TP3 ✅")
+            if not trade["tp3_hit"] and not trade["sl_hit"] and price <= trade["sl"]:
+                trade["sl_hit"] = True
+                hit_levels.append("SL 🛑")
+        else:
+            if not trade["tp1_hit"] and price <= trade["tp1"]:
+                trade["tp1_hit"] = True
+                hit_levels.append("TP1 ✅")
+            if not trade["tp2_hit"] and price <= trade["tp2"]:
+                trade["tp2_hit"] = True
+                hit_levels.append("TP2 ✅")
+            if not trade["tp3_hit"] and price <= trade["tp3"]:
+                trade["tp3_hit"] = True
+                hit_levels.append("TP3 ✅")
+            if not trade["tp3_hit"] and not trade["sl_hit"] and price >= trade["sl"]:
+                trade["sl_hit"] = True
+                hit_levels.append("SL 🛑")
+
+        if hit_levels:
+            tp1_mark = "✅" if trade["tp1_hit"] else "⬜"
+            tp2_mark = "✅" if trade["tp2_hit"] else "⬜"
+            tp3_mark = "✅" if trade["tp3_hit"] else "⬜"
+            sl_mark = "🛑" if trade["sl_hit"] else "⬜"
+
+            msg = (
+                f"📌 <b>{symbol} — {side} Hedef Güncellemesi</b>\n"
+                f"Tetiklenen: <b>{', '.join(hit_levels)}</b>\n"
+                f"Güncel Fiyat: <code>{fmt_price(price)}</code> | Giriş: <code>{fmt_price(trade['entry'])}</code>\n"
+                f"Durum: TP1 {tp1_mark} | TP2 {tp2_mark} | TP3 {tp3_mark} | SL {sl_mark}"
+            )
+            log(f"Hedef bildirimi: {symbol} {side} -> {', '.join(hit_levels)}")
+            send_telegram(msg)
+
+            if trade["tp3_hit"] or trade["sl_hit"]:
+                to_remove.append(symbol)
+
+    for symbol in to_remove:
+        active_trades.pop(symbol, None)
+
+
 def main() -> None:
     symbols = get_top_symbols(TOP_N)
     bucket_sec = interval_to_seconds(INTERVAL)
@@ -130,10 +207,12 @@ def main() -> None:
         f"🟢 <b>Scalping Bot Aktif</b>\n"
         f"Kaldıraç: <b>{LEVERAGE}x ({MARGIN_MODE})</b>\n"
         f"Zaman Dilimi: <b>{INTERVAL}</b>\n"
-        f"Evren: <b>İlk {len(symbols)} USDT Paritesi (24s Hacim)</b>"
+        f"Evren: <b>İlk {len(symbols)} USDT Paritesi (24s Hacim)</b>\n"
+        f"Takip: <b>TP1 / TP2 / TP3 / SL İşaretleme Aktif</b>"
     )
 
     last_sent = {}
+    active_trades = {}
     last_list_refresh = time.time()
 
     while True:
@@ -142,6 +221,12 @@ def main() -> None:
                 symbols = get_top_symbols(TOP_N)
                 last_list_refresh = time.time()
                 log(f"İlk {len(symbols)} sembol listesi yenilendi.")
+
+            try:
+                prices = get_all_prices()
+                check_active_trades(active_trades, prices)
+            except Exception as e:
+                log(f"Fiyat takip hatası: {e}")
 
             for symbol in symbols:
                 try:
@@ -152,13 +237,27 @@ def main() -> None:
                         key = (symbol, bucket)
                         if last_sent.get(key) != side:
                             last_sent[key] = side
-                            fmt = "{:.6f}" if entry < 1 else "{:.4f}"
+                            active_trades[symbol] = {
+                                "side": side,
+                                "entry": entry,
+                                "tp1": tp1,
+                                "tp2": tp2,
+                                "tp3": tp3,
+                                "sl": sl,
+                                "tp1_hit": False,
+                                "tp2_hit": False,
+                                "tp3_hit": False,
+                                "sl_hit": False,
+                                "created_at": time.time(),
+                            }
                             msg = (
                                 f"⚡ <b>{symbol} — {side}</b>\n"
                                 f"Mod: <b>{LEVERAGE}x {MARGIN_MODE}</b> ({INTERVAL})\n"
-                                f"Giriş: <code>{fmt.format(entry)}</code>\n"
-                                f"TP1: <code>{fmt.format(tp1)}</code> | TP2: <code>{fmt.format(tp2)}</code> | TP3: <code>{fmt.format(tp3)}</code>\n"
-                                f"SL: <code>{fmt.format(sl)}</code>"
+                                f"Giriş: <code>{fmt_price(entry)}</code>\n"
+                                f"TP1: <code>{fmt_price(tp1)}</code> ⬜ | "
+                                f"TP2: <code>{fmt_price(tp2)}</code> ⬜ | "
+                                f"TP3: <code>{fmt_price(tp3)}</code> ⬜\n"
+                                f"SL: <code>{fmt_price(sl)}</code> ⬜"
                             )
                             log(f"Sinyal gönderildi: {symbol} {side}")
                             send_telegram(msg)
@@ -166,11 +265,10 @@ def main() -> None:
                     log(f"{symbol} atlandı: {e}")
                 time.sleep(REQUEST_DELAY)
 
-            # Eski bucket kayıtlarını temizle
             current_bucket = int(time.time() // bucket_sec)
             last_sent = {k: v for k, v in last_sent.items() if current_bucket - k[1] <= 4}
 
-            log(f"Tarama tamamlandı ({len(symbols)} coin). {POLL_SECONDS}sn bekleniyor...")
+            log(f"Tarama tamamlandı ({len(symbols)} coin, {len(active_trades)} aktif takip). {POLL_SECONDS}sn bekleniyor...")
         except Exception as e:
             log(f"Döngü hatası: {e}")
 
