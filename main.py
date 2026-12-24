@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import requests
@@ -15,6 +16,8 @@ INTERVAL = os.getenv("INTERVAL", "15m").strip()
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.25"))
 TRADE_TTL_HOURS = float(os.getenv("TRADE_TTL_HOURS", "24"))
+STATE_FILE = os.getenv("STATE_FILE", "trades_state.json").strip()
+REPORT_HOUR_UTC = int(os.getenv("REPORT_HOUR_UTC", "0"))
 LEVERAGE = 2
 MARGIN_MODE = "Isolated"
 
@@ -45,6 +48,36 @@ def send_telegram(text: str) -> None:
             log(f"Telegram hatası: {r.status_code} {r.text}")
     except Exception as e:
         log(f"Telegram bağlantı hatası: {e}")
+
+
+def load_state() -> dict:
+    default_state = {
+        "active_trades": {},
+        "closed_trades": [],
+        "last_daily_key": "",
+        "last_weekly_key": "",
+    }
+    if not os.path.exists(STATE_FILE):
+        return default_state
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in default_state.items():
+            data.setdefault(k, v)
+        return data
+    except Exception as e:
+        log(f"State okuma hatası: {e}")
+        return default_state
+
+
+def save_state(state: dict) -> None:
+    try:
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        log(f"State kayıt hatası: {e}")
 
 
 def get_top_symbols(limit: int = 100):
@@ -132,18 +165,38 @@ def fmt_price(price: float) -> str:
     return f"{price:.6f}" if price < 1 else f"{price:.4f}"
 
 
-def check_active_trades(active_trades: dict, prices: dict) -> None:
+def record_closed_trade(state: dict, symbol: str, trade: dict, reason: str, pnl_pct: float) -> None:
+    state["closed_trades"].append(
+        {
+            "symbol": symbol,
+            "side": trade["side"],
+            "entry": trade["entry"],
+            "reason": reason,
+            "pnl_pct": round(pnl_pct, 3),
+            "closed_at": time.time(),
+        }
+    )
+    # Son 2000 kapanan işlemi tut
+    state["closed_trades"] = state["closed_trades"][-2000:]
+
+
+def check_active_trades(state: dict, prices: dict) -> None:
+    active_trades = state["active_trades"]
     now = time.time()
     ttl_sec = TRADE_TTL_HOURS * 3600
     to_remove = []
 
     for symbol, trade in active_trades.items():
-        if now - trade["created_at"] > ttl_sec:
-            to_remove.append(symbol)
-            continue
-
         price = prices.get(symbol)
         if price is None:
+            continue
+
+        if now - trade["created_at"] > ttl_sec:
+            side = trade["side"]
+            entry = trade["entry"]
+            pnl_pct = ((price - entry) / entry * 100) if side == "LONG" else ((entry - price) / entry * 100)
+            record_closed_trade(state, symbol, trade, "TTL_EXIT", pnl_pct)
+            to_remove.append(symbol)
             continue
 
         side = trade["side"]
@@ -191,16 +244,71 @@ def check_active_trades(active_trades: dict, prices: dict) -> None:
             log(f"Hedef bildirimi: {symbol} {side} -> {', '.join(hit_levels)}")
             send_telegram(msg)
 
-            if trade["tp3_hit"] or trade["sl_hit"]:
+            if trade["tp3_hit"]:
+                record_closed_trade(state, symbol, trade, "TP3", 2.0)
+                to_remove.append(symbol)
+            elif trade["sl_hit"]:
+                pnl_pct = -1.2 if trade["tp2_hit"] else (-0.6 if trade["tp1_hit"] else -0.6)
+                record_closed_trade(state, symbol, trade, "SL", pnl_pct)
                 to_remove.append(symbol)
 
     for symbol in to_remove:
         active_trades.pop(symbol, None)
 
 
+def summarize_period(closed_trades: list, days: int) -> dict:
+    cutoff = time.time() - days * 86400
+    items = [t for t in closed_trades if t.get("closed_at", 0) >= cutoff]
+    total_pnl = sum(t.get("pnl_pct", 0.0) for t in items)
+    wins = sum(1 for t in items if t.get("pnl_pct", 0.0) > 0)
+    losses = sum(1 for t in items if t.get("pnl_pct", 0.0) < 0)
+    return {
+        "count": len(items),
+        "wins": wins,
+        "losses": losses,
+        "pnl_pct": total_pnl,
+        "lev_pnl_pct": total_pnl * LEVERAGE,
+    }
+
+
+def maybe_send_reports(state: dict) -> None:
+    now_gm = time.gmtime()
+    if now_gm.tm_hour != REPORT_HOUR_UTC:
+        return
+
+    daily_key = time.strftime("%Y-%m-%d", now_gm)
+    if state.get("last_daily_key") != daily_key:
+        d = summarize_period(state["closed_trades"], 1)
+        sign = "+" if d["pnl_pct"] >= 0 else ""
+        lev_sign = "+" if d["lev_pnl_pct"] >= 0 else ""
+        send_telegram(
+            f"📊 <b>Günlük İşlem Özeti (Son 24s)</b>\n"
+            f"Kapanan İşlem: <b>{d['count']}</b> (Kazanç: {d['wins']} | Zarar: {d['losses']})\n"
+            f"Ham Net PnL: <b>{sign}{d['pnl_pct']:.2f}%</b>\n"
+            f"{LEVERAGE}x Kaldıraç Tahmini: <b>{lev_sign}{d['lev_pnl_pct']:.2f}%</b>"
+        )
+        state["last_daily_key"] = daily_key
+        save_state(state)
+
+    weekly_key = time.strftime("%Y-W%W", now_gm)
+    if now_gm.tm_wday == 0 and state.get("last_weekly_key") != weekly_key:
+        w = summarize_period(state["closed_trades"], 7)
+        sign = "+" if w["pnl_pct"] >= 0 else ""
+        lev_sign = "+" if w["lev_pnl_pct"] >= 0 else ""
+        send_telegram(
+            f"📈 <b>Haftalık İşlem Özeti (Son 7 Gün)</b>\n"
+            f"Kapanan İşlem: <b>{w['count']}</b> (Kazanç: {w['wins']} | Zarar: {w['losses']})\n"
+            f"Ham Net PnL: <b>{sign}{w['pnl_pct']:.2f}%</b>\n"
+            f"{LEVERAGE}x Kaldıraç Tahmini: <b>{lev_sign}{w['lev_pnl_pct']:.2f}%</b>"
+        )
+        state["last_weekly_key"] = weekly_key
+        save_state(state)
+
+
 def main() -> None:
     symbols = get_top_symbols(TOP_N)
     bucket_sec = interval_to_seconds(INTERVAL)
+    state = load_state()
 
     log(f"Bot başlatılıyor | Mod: {LEVERAGE}x {MARGIN_MODE} | Adet: {len(symbols)} | Interval: {INTERVAL}")
     send_telegram(
@@ -208,11 +316,10 @@ def main() -> None:
         f"Kaldıraç: <b>{LEVERAGE}x ({MARGIN_MODE})</b>\n"
         f"Zaman Dilimi: <b>{INTERVAL}</b>\n"
         f"Evren: <b>İlk {len(symbols)} USDT Paritesi (24s Hacim)</b>\n"
-        f"Takip: <b>TP1 / TP2 / TP3 / SL İşaretleme Aktif</b>"
+        f"Takip: <b>TP1 / TP2 / TP3 / SL + Günlük/Haftalık Özet</b>"
     )
 
     last_sent = {}
-    active_trades = {}
     last_list_refresh = time.time()
 
     while True:
@@ -224,7 +331,9 @@ def main() -> None:
 
             try:
                 prices = get_all_prices()
-                check_active_trades(active_trades, prices)
+                check_active_trades(state, prices)
+                maybe_send_reports(state)
+                save_state(state)
             except Exception as e:
                 log(f"Fiyat takip hatası: {e}")
 
@@ -237,7 +346,7 @@ def main() -> None:
                         key = (symbol, bucket)
                         if last_sent.get(key) != side:
                             last_sent[key] = side
-                            active_trades[symbol] = {
+                            state["active_trades"][symbol] = {
                                 "side": side,
                                 "entry": entry,
                                 "tp1": tp1,
@@ -261,6 +370,7 @@ def main() -> None:
                             )
                             log(f"Sinyal gönderildi: {symbol} {side}")
                             send_telegram(msg)
+                            save_state(state)
                 except Exception as e:
                     log(f"{symbol} atlandı: {e}")
                 time.sleep(REQUEST_DELAY)
@@ -268,7 +378,8 @@ def main() -> None:
             current_bucket = int(time.time() // bucket_sec)
             last_sent = {k: v for k, v in last_sent.items() if current_bucket - k[1] <= 4}
 
-            log(f"Tarama tamamlandı ({len(symbols)} coin, {len(active_trades)} aktif takip). {POLL_SECONDS}sn bekleniyor...")
+            active_count = len(state["active_trades"])
+            log(f"Tarama tamamlandı ({len(symbols)} coin, {active_count} aktif takip). {POLL_SECONDS}sn bekleniyor...")
         except Exception as e:
             log(f"Döngü hatası: {e}")
 
